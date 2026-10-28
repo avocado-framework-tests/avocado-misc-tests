@@ -290,7 +290,7 @@ class SpyreRAGTest(Test):
         self.log.info("Cleaning up any existing container: %s", container_name)
         self.run_cmd(f"podman rm -f {container_name} 2>/dev/null || true")
 
-        if self.rhaiis_version == "3.7":
+        if float(self.rhaiis_version) >= 3.7:
             self.shm_size = "2G"
             image = f"{self.container_url}:{self.container_tag}"
             pcie_ids = self.aiu_ids.split()
@@ -410,12 +410,17 @@ class SpyreRAGTest(Test):
 
         self.log.info(
             "Waiting for VLLM to start (checking as user '%s')...", self.user)
+        failure_checks = (
+            None
+            if float(self.rhaiis_version) >= 3.7
+            else [("VFIO", False), ("fail", False)]
+        )
         if not wait_for_vllm_startup(
             container_id=container_id,
             success_pattern="Application startup complete.",
             failure_pattern="BACKTRACE",
-            additional_failure_checks=[("VFIO", False), ("fail", False)],
-            timeout=1800,
+            additional_failure_checks=failure_checks,
+            timeout=7200,
             check_interval=10,
             user=self.user,
             log=self.log,

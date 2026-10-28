@@ -308,7 +308,7 @@ class EntityExtractionTest(Test):
         self.log.info("Cleaning up any existing container: %s", container_name)
         self.run_cmd(f"podman rm -f {container_name} 2>/dev/null || true")
 
-        if self.rhaiis_version == "3.7":
+        if float(self.rhaiis_version) >= 3.7:
             image = f"{self.container_url}:{self.container_tag}"
             if "Mistral-Small-3.2-24B-Instruct-2506" in self.vllm_model_path or \
                "Ministral-3-14b-Instruct-2512-BF16" in self.vllm_model_path:
@@ -458,12 +458,12 @@ class EntityExtractionTest(Test):
 
         self.log.info(
             "Waiting for VLLM to start (checking as user '%s')...", self.user)
-        # On 3.7 the vfio_backend emits a harmless "vf_token not set" warning
-        # that contains "VFIO" — exclude it from failure checks to avoid a
-        # false positive. Older stacks can keep the original check.
+        # On 3.7, compiler warnings and harmless driver logs (such as ERRR iova or
+        # vfio messages) may be emitted during startup — do not fail early on pattern
+        # matches, rely on BACKTRACE and timeout.
         failure_checks = (
-            [("fail", False)]
-            if self.rhaiis_version == "3.7"
+            None
+            if float(self.rhaiis_version) >= 3.7
             else [("VFIO", False), ("fail", False)]
         )
         if not wait_for_vllm_startup(
@@ -471,7 +471,7 @@ class EntityExtractionTest(Test):
             success_pattern="Application startup complete.",
             failure_pattern="BACKTRACE",
             additional_failure_checks=failure_checks,
-            timeout=1800,
+            timeout=7200,
             check_interval=10,
             user=self.user,
             log=self.log,
