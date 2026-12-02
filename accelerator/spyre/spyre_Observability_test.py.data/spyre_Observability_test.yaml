@@ -31,3 +31,6 @@ HF_MODEL_NAME: "ibm-granite/granite-3.3-8b-instruct"
 METRICS_DURATION: "30"
 TRACE_NUM_REQUESTS: "10"
 TRACE_ANALYZER_REPO: "https://github.com/IBM/aiu-trace-analyzer.git"
+
+PERF_SUITE_REPO: ""
+
