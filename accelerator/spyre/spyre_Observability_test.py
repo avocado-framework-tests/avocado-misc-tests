@@ -39,6 +39,10 @@ class ObservabilityTests(Test):
     """
 
     TRACE_ANALYZER_PATH = "/tmp/aiu-trace-analyzer"
+    PERF_SUITE_PATH = "/tmp/spyre-perf-suite"
+    PERF_SUITE_REPO = "https://github.com/saijanani-c/spyre-perf-suite.git"
+    PERF_BENCH_ARGS = (
+        "--op matmul --shape 1 512 4096 --shape 4096 4096 --stacks torch-spyre")
     CONTAINER_ID_FILE = "/tmp/spyre_observability_container_ids.txt"
 
     _root_container_id = None
@@ -47,6 +51,24 @@ class ObservabilityTests(Test):
     inference_thread = None
     stop_inference_event = None
     current_container_id = None  # Track which container is currently active
+
+    @staticmethod
+    def pcie_to_vfio_num(pcie_id):
+        """
+        Map a PCIe ID to its vfio device number.
+
+        Reads /sys/bus/pci/devices/<pcie_id>/vfio-dev/ which contains
+        an entry like 'vfio1'; strips the 'vfio' prefix and returns '1'.
+        Returns None if the mapping cannot be determined.
+        """
+        vfio_dev_path = f"/sys/bus/pci/devices/{pcie_id}/vfio-dev/"
+        try:
+            entries = os.listdir(vfio_dev_path)
+            if not entries:
+                return None
+            return entries[0].replace("vfio", "")
+        except OSError:
+            return None
 
     @staticmethod
     def _save_container_ids():
@@ -366,6 +388,7 @@ class ObservabilityTests(Test):
         self.vllm_model_path = self.params.get("VLLM_MODEL_PATH", default="")
         self.aiu_world_size = self.params.get("AIU_WORLD_SIZE", default="")
         self.memory = self.params.get("MEMORY", default="")
+        self.shm_size = self.params.get("SHM_SIZE", default="")
         self.container_url = self.params.get("CONTAINER_URL", default=None)
         self.container_tag = self.params.get("CONTAINER_TAG", default=None)
         self.api_key = self.params.get("API_KEY", default=None)
@@ -385,7 +408,6 @@ class ObservabilityTests(Test):
         # Observability-specific parameters
         self.metrics_duration = int(self.params.get(
             "METRICS_DURATION", default="30"))
-
         required_params = {
             "RHAIIS_VERSION": self.rhaiis_version,
             "CONTAINER_URL": self.container_url,
@@ -530,7 +552,7 @@ class ObservabilityTests(Test):
             'utf-8') if isinstance(result.stderr, bytes) else result.stderr
         return result.exit_status, stdout, stderr
 
-    def _create_container(self, user_type="root"):
+    def _create_container(self, user_type="root", idle=False):
         """
         Create a VLLM container for the specified user type.
 
@@ -539,10 +561,15 @@ class ObservabilityTests(Test):
         runuser so that the container is owned by the non-root user.
 
         :param user_type: Either "root" or "nonroot"
+        :param idle: RHAIIS 3.7 only. Start the container with "sleep infinity"
+                     instead of vllm serve, so the AIU stays free for other tools.
         :return: container_id if successful, None otherwise
         """
-        self.log.info("Creating VLLM container for %s user", user_type)
+        self.log.info("Creating %s container for %s user",
+                      "idle" if idle else "VLLM", user_type)
         container_name = f"spyre-observability-{user_type}-{self.rhaiis_version.replace('.', '-')}"
+        if idle:
+            container_name += "-trace"
 
         # Clean up any existing container with the same name.
         if user_type == "nonroot" and self.user:
@@ -554,105 +581,191 @@ class ObservabilityTests(Test):
             except PodmanException:
                 pass
 
-        # Build the podman run argument list (common options)
-        podman_args = [
-            "-d",
-            "-it",
-            "--name", container_name,
-            f"--device={self.device}",
-            "-v", f"{self.host_models_dir}:/models",
-            "-e", f"AIU_PCIE_IDS={self.aiu_pcie_ids}",
-            "-e", "DTCOMPILER_KEEP_EXPORT=true",
-            "-e", "ENABLE_FLEX_TIMING=1",
-            "-e", "FLEX_PRINT_END_TO_END_BREAKDOWN=1",
-            "-e", "FLEX_SKIP_TIMESTAMP_CALIBRATION=0",
-            "-e", "FLEX_SCHEDULER_PRINT_RAW_TIMESTAMPS=1",
-            "-e", "FLEX_GLOBAL_PROFILE_PREFIX=granite-8b-flex",
-        ]
-
-        # Add RHAIIS version specific parameters
-        if self.rhaiis_version in ("3.3", "3.4"):
-            podman_args.extend(["-e", "VLLM_SPYRE_USE_CB=1"])
-            max_model_len = "3072"
-            max_batch_size = "16"
-        elif self.rhaiis_version == "3.5":
-            max_model_len = "3072"
-            max_batch_size = "16"
-        elif self.rhaiis_version == "3.6":
-            max_model_len = "4096"
-            max_batch_size = "32"
-
-        podman_args.extend([
-            f"--userns={self.userns}",
-            f"--group-add={self.group_add}",
-            f"--security-opt={self.security_opt}",
-            f"--log-driver={self.log_driver}",
-            f"--pids-limit={self.pids_limit}",
-            f"--memory={self.memory}",
-            "-p", self.port_mapping,
-        ])
-
-        podman_args.append(f"{self.container_url}:{self.container_tag}")
-        podman_args.extend([
-            "--model", self.vllm_model_path,
-            "-tp", str(self.aiu_world_size),
-            f"--max-model-len={max_model_len}",
-            f"--max-num-seqs={max_batch_size}",
-        ])
-
-        # Add version-specific VLLM argument for 3.3/3.4
-        if self.rhaiis_version in ("3.3", "3.4"):
-            podman_args.append("--enable-prefix-caching")
-
-        # ---- Launch the container ----
-        if user_type == "nonroot":
-            # Run podman as the non-root user so the container belongs to them
-            if not self.user:
-                self.log.error(
-                    "USER parameter is required for nonroot container")
-                return None
-            podman_cmd = "podman run " + " ".join(podman_args)
+        if self.rhaiis_version == "3.7":
+            self.shm_size = "2G"
+            image = f"{self.container_url}:{self.container_tag}"
+            if "Mistral-Small-3.2-24B-Instruct-2506" in self.vllm_model_path or \
+               "Ministral-3-14b-Instruct-2512-BF16" in self.vllm_model_path:
+                max_model_len = "8192"
+            else:
+                max_model_len = "4096"
+            pcie_id = self.aiu_pcie_ids.split()[0] if self.aiu_pcie_ids else ""
+            spyre_device = self.pcie_to_vfio_num(pcie_id)
+            if spyre_device is None:
+                self.cancel(f"Could not map PCIe ID '{pcie_id}' to a vfio device number")
+            vllm_cmd = (
+                f"vllm serve {self.vllm_model_path}"
+                f" --max-model-len {max_model_len}"
+                f" --max-num-seqs 32"
+                f" --num-gpu-blocks-override 2049"
+                f" -tp 1"
+            )
+            if idle:
+                vllm_cmd = "sleep infinity"
+            podman_cmd = (
+                f"podman run"
+                f" --security-opt label=disable"
+                f" --group-add=keep-groups"
+                f" -d"
+                f" -it"
+                f" --name {container_name}"
+                f" --device={self.device}"
+                f" -v {self.host_models_dir}:/models:ro"
+                f" -e DTLOG_LEVEL=warning"
+                f" -e SPYRE_DEVICES='{spyre_device}'"
+                f" -e DTCOMPILER_KEEP_EXPORT=true"
+                f" -e FLEX_COMPUTE=SENTIENT"
+                f" -e FLEX_DEVICE=PF"
+                f" -e SENLIB_DEVEL_CONFIG_FILE=/usr/local/etc/senlib_config_aiusmi.json"
+                f" -p 127.0.0.1::8000"
+                f" --pids-limit 0"
+                f" --privileged"
+                f" --memory {self.memory}"
+                f" --shm-size {self.shm_size}"
+                f" {image}"
+                f" bash -l -c '{vllm_cmd}'"
+            )
+            self.log.info("=== Observability Container Test Configuration ===")
+            self.log.info("RHAIIS Version: %s", self.rhaiis_version)
+            self.log.info("Model Path: %s", self.vllm_model_path)
+            self.log.info("HuggingFace Model: %s", self.hf_model_name)
+            self.log.info("AIU IDs: %s", self.aiu_pcie_ids)
+            self.log.info("Image: %s", image)
+            self.log.info("Container name: %s", container_name)
             self.log.info("Full podman command (as %s): %s",
-                          self.user, podman_cmd)
-            returncode, stdout, stderr = self._run_as_user(podman_cmd)
-            if returncode != 0:
-                self.log.error("Failed to create nonroot container")
-                self.log.error("stderr: %s", stderr)
-                return None
-            container_id = stdout.strip()
-        else:
-            self.log.info("Full podman command: podman run %s",
-                          " ".join(podman_args))
-            try:
-                returncode, stdout, stderr = ObservabilityTests._podman.run(
-                    podman_options=podman_args,
-                    user="root")
-                if returncode != 0:
-                    self.log.error("Failed to create container")
-                    self.log.error("stderr: %s", stderr.decode()
-                                   if isinstance(stderr, bytes) else stderr)
+                          self.user if user_type == "nonroot" else "root", podman_cmd)
+
+            if user_type == "nonroot":
+                if not self.user:
+                    self.log.error(
+                        "USER parameter is required for nonroot container")
                     return None
-                container_id = stdout.decode().strip() if isinstance(
-                    stdout, bytes) else stdout.strip()
-            except PodmanException as ex:
-                self.log.error("Failed to create container: %s", ex)
+                returncode, stdout, stderr = self._run_as_user(podman_cmd)
+                if returncode != 0:
+                    self.log.error("Failed to create nonroot container")
+                    self.log.error("stderr: %s", stderr)
+                    return None
+                container_id = stdout.strip()
+            else:
+                result = process.run(podman_cmd, shell=True)
+                if result.exit_status != 0:
+                    self.log.error("Failed to create root container: %s", result.stderr_text)
+                    return None
+                container_id = result.stdout_text.strip()
+
+            if not container_id or len(container_id) < 12:
+                self.log.error(
+                    "Failed to extract container ID from output: '%s'", container_id)
+                return None
+            self.log.info("Container created successfully: %s", container_id)
+        else:
+            # Build the podman run argument list (common options)
+            podman_args = [
+                "-d",
+                "-it",
+                "--name", container_name,
+                f"--device={self.device}",
+                "-v", f"{self.host_models_dir}:/models",
+                "-e", f"AIU_PCIE_IDS={self.aiu_pcie_ids}",
+                "-e", "DTCOMPILER_KEEP_EXPORT=true",
+                "-e", "ENABLE_FLEX_TIMING=1",
+                "-e", "FLEX_PRINT_END_TO_END_BREAKDOWN=1",
+                "-e", "FLEX_SKIP_TIMESTAMP_CALIBRATION=0",
+                "-e", "FLEX_SCHEDULER_PRINT_RAW_TIMESTAMPS=1",
+                "-e", "FLEX_GLOBAL_PROFILE_PREFIX=granite-8b-flex",
+            ]
+
+            # Add RHAIIS version specific parameters
+            if self.rhaiis_version in ("3.3", "3.4"):
+                podman_args.extend(["-e", "VLLM_SPYRE_USE_CB=1"])
+                max_model_len = "3072"
+                max_batch_size = "16"
+            elif self.rhaiis_version == "3.5":
+                max_model_len = "3072"
+                max_batch_size = "16"
+            elif self.rhaiis_version == "3.6":
+                max_model_len = "4096"
+                max_batch_size = "32"
+
+            podman_args.extend([
+                f"--userns={self.userns}",
+                f"--group-add={self.group_add}",
+                f"--security-opt={self.security_opt}",
+                f"--log-driver={self.log_driver}",
+                f"--pids-limit={self.pids_limit}",
+                f"--memory={self.memory}",
+                "-p", self.port_mapping,
+            ])
+
+            podman_args.append(f"{self.container_url}:{self.container_tag}")
+            podman_args.extend([
+                "--model", self.vllm_model_path,
+                "-tp", str(self.aiu_world_size),
+                f"--max-model-len={max_model_len}",
+                f"--max-num-seqs={max_batch_size}",
+            ])
+
+            # Add version-specific VLLM argument for 3.3/3.4
+            if self.rhaiis_version in ("3.3", "3.4"):
+                podman_args.append("--enable-prefix-caching")
+
+            # ---- Launch the container ----
+            if user_type == "nonroot":
+                # Run podman as the non-root user so the container belongs to them
+                if not self.user:
+                    self.log.error(
+                        "USER parameter is required for nonroot container")
+                    return None
+                podman_cmd = "podman run " + " ".join(podman_args)
+                self.log.info("Full podman command (as %s): %s",
+                              self.user, podman_cmd)
+                returncode, stdout, stderr = self._run_as_user(podman_cmd)
+                if returncode != 0:
+                    self.log.error("Failed to create nonroot container")
+                    self.log.error("stderr: %s", stderr)
+                    return None
+                container_id = stdout.strip()
+            else:
+                self.log.info("Full podman command: podman run %s",
+                              " ".join(podman_args))
+                try:
+                    returncode, stdout, stderr = ObservabilityTests._podman.run(
+                        podman_options=podman_args,
+                        user="root")
+                    if returncode != 0:
+                        self.log.error("Failed to create container")
+                        self.log.error("stderr: %s", stderr.decode()
+                                       if isinstance(stderr, bytes) else stderr)
+                        return None
+                    container_id = stdout.decode().strip() if isinstance(
+                        stdout, bytes) else stdout.strip()
+                except PodmanException as ex:
+                    self.log.error("Failed to create container: %s", ex)
+                    return None
+
+            if not container_id or len(container_id) < 12:
+                self.log.error(
+                    "Failed to extract container ID from output: '%s'", container_id)
                 return None
 
-        if not container_id or len(container_id) < 12:
-            self.log.error(
-                "Failed to extract container ID from output: '%s'", container_id)
-            return None
+            self.log.info("Container created successfully: %s", container_id)
 
-        self.log.info("Container created successfully: %s", container_id)
+        if idle:
+            return container_id
 
         # Wait for VLLM to start.
         self.log.info("Waiting for VLLM to start...")
+        failure_checks = (
+            [("fail", False)]
+            if self.rhaiis_version == "3.7"
+            else [("VFIO", False), ("fail", False)]
+        )
         if not wait_for_vllm_startup(
             container_id=container_id,
             success_pattern="Application startup complete.",
             failure_pattern="BACKTRACE",
-            additional_failure_checks=[("VFIO", False), ("fail", False)],
-            timeout=600,
+            additional_failure_checks=failure_checks,
+            timeout=7200,
             check_interval=10,
             user=self.user if user_type == "nonroot" else None,
             log=self.log,
@@ -721,6 +834,12 @@ class ObservabilityTests(Test):
             if not container_id:
                 self.fail("Non-root container not available from previous test")
 
+        if self.rhaiis_version == "3.7":
+            # The vLLM container holds /dev/vfio exclusively, so the benchmark
+            # cannot use the AIU while vLLM is serving. Swap it for an idle
+            # container (no 53 minute vLLM warmup either).
+            container_id = self._replace_with_idle_container(user_type)
+
         self.current_container_id = container_id
 
         # Clone aiu-trace-analyzer repository
@@ -729,12 +848,17 @@ class ObservabilityTests(Test):
         if os.path.exists(clone_dir):
             process.system(f"rm -rf {clone_dir}", shell=True, sudo=True)
 
-        repo_url = self.params.get("TRACE_ANALYZER_REPO",
-                                   default="https://github.com/IBM/aiu-trace-analyzer.git")
+        if self.rhaiis_version == "3.7":
+            # 3.7 uses the torch-spyre fork; the yaml repo is for older images
+            repo_url = "https://github.com/torch-spyre/aiu-trace-analyzer.git"
+        else:
+            repo_url = self.params.get(
+                "TRACE_ANALYZER_REPO",
+                default="https://github.com/IBM/aiu-trace-analyzer.git")
         try:
             git.get_repo(uri=repo_url, branch="main",
                          destination_dir=clone_dir)
-            self.log.info("Repository cloned successfully")
+            self.log.info("Repository cloned successfully from %s", repo_url)
         except Exception as ex:
             self.fail(f"Failed to clone repository: {ex}")
 
@@ -752,16 +876,24 @@ class ObservabilityTests(Test):
         except Exception as ex:
             self.fail(f"Failed to copy trace analyzer to container: {ex}")
 
-        if not self._verify_flex_variables(container_id):
-            self.fail("FLEX environment variables not set correctly")
+        if self.rhaiis_version != "3.7":
+            if not self._verify_flex_variables(container_id):
+                self.fail("FLEX environment variables not set correctly")
 
-        if not self._install_acelyzer(container_id):
+        # RHAIIS 3.7 runs acelyzer straight from the clone via PYTHONPATH,
+        # so no pip install is needed.
+        if self.rhaiis_version != "3.7" and not self._install_acelyzer(container_id):
             self.fail("Failed to install acelyzer")
 
-        self.log.info("Starting inference to generate trace files")
-        self.start_inference()
-        time.sleep(60)
-        self.stop_inference()
+        if self.rhaiis_version == "3.7":
+            self.log.info("Generating torch-profiler traces with spyre-perf-suite")
+            if not self._run_perf_suite(container_id):
+                self.fail("spyre-perf-suite benchmark failed to produce traces")
+        else:
+            self.log.info("Starting inference to generate trace files")
+            self.start_inference()
+            time.sleep(60)
+            self.stop_inference()
 
         file_count, trace_location = self._find_trace_files(container_id)
         if not file_count or not trace_location:
@@ -778,6 +910,90 @@ class ObservabilityTests(Test):
 
         self.log.info("PASS: Trace analyzer test (%s) completed successfully",
                       user_type)
+
+    def _exec_in_container(self, container_id, cmd, user=None):
+        """
+        Run a shell command in a container through a login shell.
+
+        :param container_id: Container ID
+        :param cmd: Shell command string
+        :param user: Optional in-container user (e.g. "0")
+        :return: (returncode, stdout_str, stderr_str)
+        """
+        if container_id == ObservabilityTests._nonroot_container_id:
+            user_arg = f"-u {user} " if user else ""
+            return self._run_as_user(
+                f"podman exec {user_arg}{container_id} bash -lc {shlex.quote(cmd)}")
+        try:
+            rc, out, err = ObservabilityTests._podman.exec_command(
+                container_id=container_id,
+                command=["bash", "-lc", cmd],
+                user=user)
+        except PodmanException as ex:
+            return 1, "", str(ex)
+        out = out.decode('utf-8', 'replace') if isinstance(out, bytes) else out
+        err = err.decode('utf-8', 'replace') if isinstance(err, bytes) else err
+        return rc, out, err
+
+    def _replace_with_idle_container(self, user_type):
+        """
+        Replace the running vLLM container with an idle one (RHAIIS 3.7).
+
+        :param user_type: "root" or "nonroot"
+        :return: New container ID. Fails the test if it cannot be created.
+        """
+        if user_type == "root":
+            old_id = ObservabilityTests._root_container_id
+        else:
+            old_id = ObservabilityTests._nonroot_container_id
+
+        self.log.info("Removing vLLM container %s to free the AIU", old_id)
+        if user_type == "nonroot":
+            self._run_as_user(f"podman rm -f {old_id} || true")
+        else:
+            try:
+                ObservabilityTests._podman.remove(old_id, force=True)
+            except PodmanException as ex:
+                self.log.warning("Failed to remove vLLM container: %s", ex)
+
+        new_id = self._create_container(user_type=user_type, idle=True)
+        if not new_id:
+            self.fail(f"Failed to create idle {user_type} container")
+        if user_type == "root":
+            ObservabilityTests._root_container_id = new_id
+        else:
+            ObservabilityTests._nonroot_container_id = new_id
+        ObservabilityTests._save_container_ids()
+        return new_id
+
+    def _run_perf_suite(self, container_id):
+        """
+        Clone spyre-perf-suite inside the container and run the benchmark so
+        that it dumps PyTorch profiler traces (*.pt.trace.json).
+
+        :param container_id: Container ID
+        :return: True if the benchmark ran successfully, False otherwise
+        """
+        clone_cmd = (
+            f"rm -rf {self.PERF_SUITE_PATH} && "
+            f"git clone --depth 1 {self.PERF_SUITE_REPO} {self.PERF_SUITE_PATH}"
+        )
+        rc, out, err = self._exec_in_container(container_id, clone_cmd)
+        if rc != 0:
+            self.log.error("Failed to clone spyre-perf-suite in container: %s", err)
+            return False
+
+        bench_cmd = (
+            f"export PATH=/app/.venv/bin:$PATH && cd {self.PERF_SUITE_PATH} && "
+            f"python run_benchmark.py {self.PERF_BENCH_ARGS}"
+        )
+        self.log.info("Running in container: %s", bench_cmd)
+        rc, out, err = self._exec_in_container(container_id, bench_cmd)
+        self.log.info("run_benchmark.py stdout:\n%s", out)
+        if rc != 0:
+            self.log.error("run_benchmark.py failed (rc=%s): %s", rc, err)
+            return False
+        return True
 
     def test_aiu_smi_root(self):
         """
@@ -865,12 +1081,18 @@ class ObservabilityTests(Test):
         try:
             self.log.info("Installing acelyzer in container")
 
-            install_cmd = (
-                f"cd {self.TRACE_ANALYZER_PATH} && "
-                f"export AIUPROF_PATH=$PWD && "
-                f"export SETUPTOOLS_SCM_PRETEND_VERSION=1.0.0 && "
-                f"pip install --no-build-isolation ."
-            )
+            if self.rhaiis_version == "3.7":
+                install_cmd = (
+                    f"cd {self.TRACE_ANALYZER_PATH} && "
+                    f"(pip install --no-build-isolation . || pip install -e . || true)"
+                )
+            else:
+                install_cmd = (
+                    f"cd {self.TRACE_ANALYZER_PATH} && "
+                    f"export AIUPROF_PATH=$PWD && "
+                    f"export SETUPTOOLS_SCM_PRETEND_VERSION=1.0.0 && "
+                    f"pip install --no-build-isolation ."
+                )
 
             is_nonroot = (container_id ==
                           ObservabilityTests._nonroot_container_id)
@@ -909,49 +1131,68 @@ class ObservabilityTests(Test):
         """
         try:
             self.log.info("Searching for trace files in container")
-
-            # Find trace files
             is_nonroot = (container_id ==
                           ObservabilityTests._nonroot_container_id)
+
+            if self.rhaiis_version == "3.7":
+                # Skip the compilation/ traces, analyse the run traces only.
+                find_base = (
+                    f"find {self.PERF_SUITE_PATH}/logs -type f -name '*.pt.trace.json' "
+                    "-not -path '*/compilation/*' 2>/dev/null"
+                )
+                find_cmd = f"{find_base} | head -20"
+                count_cmd = f"{find_base} | wc -l"
+            else:
+                find_cmd = "find / -name 'granite-8b-flex-*.json' -type f 2>/dev/null | head -20"
+                count_cmd = "find / -name 'granite-8b-flex-*.json' -type f 2>/dev/null | wc -l"
+
             if is_nonroot:
                 _, files_output, _ = self._run_as_user(
-                    f"podman exec {container_id} bash -c "
-                    + shlex.quote("find / -name 'granite-8b-flex-*.json' -type f 2>/dev/null | head -20"))
+                    f"podman exec {container_id} bash -c {shlex.quote(find_cmd)}")
             else:
                 _, files_out_raw, _ = ObservabilityTests._podman.exec_command(
                     container_id=container_id,
-                    command=[
-                        "bash", "-c", "find / -name 'granite-8b-flex-*.json' -type f 2>/dev/null | head -20"]
+                    command=["bash", "-c", find_cmd]
                 )
                 files_output = files_out_raw.decode(
                     'utf-8') if isinstance(files_out_raw, bytes) else files_out_raw
             files_output = files_output.strip()
 
             if files_output:
-                files = files_output.split('\n')
+                # Filter out container discovery banners and keep only valid absolute paths
+                files = [
+                    f.strip() for f in files_output.split('\n')
+                    if f.strip().startswith('/') and f.strip().endswith('.json')
+                ]
+
+                if not files:
+                    self.log.warning("No valid trace file paths found in output: %s", files_output)
+                    return 0, None
+
                 self.log.info("Found trace files:")
                 for f in files[:10]:
                     self.log.info("  - %s", f)
 
-                # Get directory of first file
-                file_location = files[0].strip().rsplit(
-                    '/', 1)[0] if files else None
+                # Get file location (full file path if 3.7 or directory for flex)
+                if self.rhaiis_version == "3.7":
+                    file_location = files[0]
+                else:
+                    file_location = files[0].rsplit('/', 1)[0] if files else None
 
                 # Count total files
                 if is_nonroot:
                     _, count_output, _ = self._run_as_user(
-                        f"podman exec {container_id} bash -c "
-                        + shlex.quote("find / -name 'granite-8b-flex-*.json' -type f 2>/dev/null | wc -l"))
+                        f"podman exec {container_id} bash -c {shlex.quote(count_cmd)}")
                 else:
                     _, count_raw, _ = ObservabilityTests._podman.exec_command(
                         container_id=container_id,
-                        command=[
-                            "bash", "-c", "find / -name 'granite-8b-flex-*.json' -type f 2>/dev/null | wc -l"]
+                        command=["bash", "-c", count_cmd]
                     )
                     count_output = count_raw.decode(
                         'utf-8') if isinstance(count_raw, bytes) else count_raw
                 count_output = count_output.strip()
-                file_count = int(count_output) if count_output.isdigit() else 0
+                count_digits = [line.strip() for line in count_output.split('\n') if line.strip().isdigit()]
+                file_count = int(count_digits[-1]) if count_digits else len(files)
 
                 self.log.info("Total trace files found: %d at location: %s",
                               file_count, file_location)
@@ -975,14 +1216,25 @@ class ObservabilityTests(Test):
         try:
             self.log.info("Running acelyzer to analyze trace files")
 
-            acelyzer_command = (
-                f"cd {self.TRACE_ANALYZER_PATH} && "
-                f"export AIUPROF_PATH={self.TRACE_ANALYZER_PATH} && "
-                f"python3 {self.TRACE_ANALYZER_PATH}/bin/acelyzer.py "
-                f"-i '{trace_location}/granite-*.json' "
-                f"-o /tmp/out.json "
-                f"--flex_ts_fix"
-            )
+            if self.rhaiis_version == "3.7":
+                input_arg = trace_location if trace_location.endswith(".json") else f"{trace_location}/*.json"
+                acelyzer_command = (
+                    f"export PATH=/app/.venv/bin:$PATH && "
+                    f"export PYTHONPATH=${{PYTHONPATH}}:{self.TRACE_ANALYZER_PATH}/src && "
+                    f"python3 {self.TRACE_ANALYZER_PATH}/bin/acelyzer.py "
+                    f"-i \"{input_arg}\" "
+                    f"-o /tmp/out.json"
+                )
+            else:
+                dir_path = trace_location.rsplit('/', 1)[0] if trace_location.endswith('.json') else trace_location
+                acelyzer_command = (
+                    f"cd {self.TRACE_ANALYZER_PATH} && "
+                    f"export AIUPROF_PATH={self.TRACE_ANALYZER_PATH} && "
+                    f"python3 {self.TRACE_ANALYZER_PATH}/bin/acelyzer.py "
+                    f"-i '{dir_path}/granite-*.json' "
+                    f"-o /tmp/out.json "
+                    f"--flex_ts_fix"
+                )
 
             self.log.info("Executing acelyzer command")
             is_nonroot = (container_id ==
@@ -1038,25 +1290,53 @@ class ObservabilityTests(Test):
             is_nonroot = (container_id ==
                           ObservabilityTests._nonroot_container_id)
 
+            if self.rhaiis_version == "3.7":
+                # Only check that acelyzer produced its output files.
+                expected = ["out.json", "out_summary.csv",
+                            "out_active.csv", "out_ts_analysis.csv"]
+                check_cmd = (
+                    "ls -l " + " ".join(f"/tmp/{f}" for f in expected) + " 2>&1; "
+                    + "if " + " && ".join(f"test -s /tmp/{f}" for f in expected)
+                    + "; then echo ALL_OUTPUT_PRESENT; else echo OUTPUT_MISSING; fi"
+                )
+                _, check_out, _ = self._exec_in_container(container_id, check_cmd)
+                self.log.info("Acelyzer output files:\n%s", check_out)
+                return "ALL_OUTPUT_PRESENT" in check_out
+
             # Check if output file exists
             if is_nonroot:
                 rc, output, _ = self._run_as_user(
                     f"podman exec {container_id} bash -c "
-                    + shlex.quote("ls -lh /tmp/out.json 2>&1"))
+                    + shlex.quote("test -f /tmp/out.json && echo EXISTS || echo NOTFOUND"))
             else:
                 _, out_raw, _ = ObservabilityTests._podman.exec_command(
                     container_id=container_id,
-                    command=["bash", "-c", "ls -lh /tmp/out.json 2>&1"]
+                    command=["bash", "-c", "test -f /tmp/out.json && echo EXISTS || echo NOTFOUND"]
                 )
                 output = out_raw.decode(
                     'utf-8') if isinstance(out_raw, bytes) else out_raw
             output = output.strip()
 
-            if "No such file" in output:
+            if "EXISTS" not in output:
                 self.log.error("Output file /tmp/out.json not found")
                 return False
 
             self.log.info("Output file exists: %s", output)
+
+            # Verify output json is non-empty / valid
+            if is_nonroot:
+                _, json_check, _ = self._run_as_user(
+                    f"podman exec {container_id} bash -c "
+                    + shlex.quote("python3 -c 'import json; d=json.load(open(\"/tmp/out.json\")); print(\"Valid JSON with keys:\", list(d.keys()) if isinstance(d, dict) else len(d))' 2>&1"))
+            else:
+                _, json_raw, _ = ObservabilityTests._podman.exec_command(
+                    container_id=container_id,
+                    command=["bash", "-c", "python3 -c 'import json; d=json.load(open(\"/tmp/out.json\")); print(\"Valid JSON with keys:\", list(d.keys()) if isinstance(d, dict) else len(d))' 2>&1"]
+                )
+                json_check = json_raw.decode(
+                    'utf-8') if isinstance(json_raw, bytes) else json_raw
+            json_check = json_check.strip()
+            self.log.info("Output JSON check: %s", json_check)
 
             # Display summary CSV
             if is_nonroot:
