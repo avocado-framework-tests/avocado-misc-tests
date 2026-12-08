@@ -60,7 +60,7 @@ The suite includes 4 tests that run sequentially:
 # Observability-Specific Parameters
 - `METRICS_DURATION`: Duration to capture metrics in seconds(default: "30")
 - `TRACE_NUM_REQUESTS`: Number of inference requests for trace generation(default: "10")
-- `TRACE_ANALYZER_REPO`: Git repository for acelyzer(default: "https://github.com/IBM/aiu-trace-analyzer.git")
+- `TRACE_ANALYZER_REPO`: Git repository for acelyzer(default: "https://github.com/torch-spyre/aiu-trace-analyzer.git" for RHAIIS 3.7+, "https://github.com/IBM/aiu-trace-analyzer.git" for older versions)
 
 # Quick Start
 
