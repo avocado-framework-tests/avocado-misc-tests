@@ -106,7 +106,7 @@ class HtxTest(Test):
             exercisers = ["hxecapi_afu_dir", "hxedapl", "hxecapi", "hxeocapi"]
             for exerciser in exercisers:
                 process.run(
-                    f"sed -i 's/{exerciser,}//g' {htx_path}/bin/Makefile")
+                    f"sed -i 's/{exerciser}//g' {htx_path}/bin/Makefile")
             build.make(htx_path, extra_args="all")
             build.make(htx_path, extra_args="tar")
             process.run("tar --touch -xvzf htx_package.tar.gz")
