@@ -532,6 +532,22 @@ class ObservabilityTests(Test):
             except PodmanException as ex:
                 self.cancel(f"Failed to pull container image: {ex}")
 
+            # Podman keeps registry credentials and images per user, so the
+            # non-root user needs its own login and pull.
+            if self.user and self.user != "root":
+                try:
+                    if self.api_key:
+                        ObservabilityTests._podman.login(
+                            registry=self.container_url.split('/')[0],
+                            api_key=self.api_key, user=self.user)
+                    self.log.info("Pulling container image as user '%s': %s",
+                                  self.user, image)
+                    ObservabilityTests._podman.pull(image, user=self.user)
+                except PodmanException as ex:
+                    self.log.warning(
+                        "Failed to login/pull image as user '%s': %s",
+                        self.user, ex)
+
         self.log.info(
             "Setup complete - containers will be created by individual tests")
 
