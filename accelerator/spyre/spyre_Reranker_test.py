@@ -14,6 +14,7 @@
 # Authors: Abdul Haleem (abdhalee@linux.ibm.com)
 
 import os
+import shlex
 from avocado import Test
 from avocado.utils import process
 from avocado.utils.podman import (Podman, PodmanException,
@@ -298,7 +299,8 @@ class SpyreRerankerTest(Test):
 
         container_name = f"spyre-reranker-test-{self.rhaiis_version.replace('.', '-')}"
         self.log.info("Cleaning up any existing container: %s", container_name)
-        self.run_cmd(f"podman rm -f {container_name} 2>/dev/null || true")
+        self.run_cmd(f"podman rm -f {container_name} 2>/dev/null || true",
+                     user=self.user)
 
         if float(self.rhaiis_version) >= 3.7:
             self.shm_size = "2G"
@@ -340,6 +342,8 @@ class SpyreRerankerTest(Test):
             self.log.info("Image: %s", image)
             self.log.info("Container name: %s", container_name)
             self.log.info("Full podman command: %s", podman_cmd)
+            if self.user and self.user != "root":
+                podman_cmd = f"su - {self.user} -c {shlex.quote(podman_cmd)}"
             result = process.run(podman_cmd, shell=True)
             if result.exit_status != 0:
                 self.fail(f"Container creation failed: {result.stderr_text}")
