@@ -265,10 +265,7 @@ class SpyreServiceabilityTest(Test):
             self.log.info("Container name: %s", container_name)
             self.log.info("Full podman command (as %s): %s", user_display, podman_cmd)
 
-            if user_display and user_display != "root":
-                cmd = f"su - {user_display} -c {shlex.quote(podman_cmd)}"
-            else:
-                cmd = podman_cmd
+            cmd = f"su - {user_display} -c {shlex.quote(podman_cmd)}"
 
             result = process.run(cmd, shell=True, ignore_status=True)
             if result.exit_status != 0:
