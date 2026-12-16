@@ -985,8 +985,8 @@ class ObservabilityTests(Test):
 
     def _run_perf_suite(self, container_id):
         """
-        Clone spyre-perf-suite inside the container and run the benchmark so
-        that it dumps PyTorch profiler traces (*.pt.trace.json).
+        Clone spyre-perf-suite on the host, copy it into the container and run the benchmark so that it dumps PyTorch
+        profiler traces (*.pt.trace.json).
 
         :param container_id: Container ID
         :return: True if the benchmark ran successfully, False otherwise
@@ -996,13 +996,31 @@ class ObservabilityTests(Test):
             self.log.error("PERF_SUITE_REPO is not set in the yaml/input file")
             return False
 
-        clone_cmd = (
-            f"rm -rf {self.PERF_SUITE_PATH} && "
-            f"git clone {perf_suite_repo} {self.PERF_SUITE_PATH}"
-        )
-        rc, out, err = self._exec_in_container(container_id, clone_cmd)
+        self.log.info("Cloning spyre-perf-suite on the host")
+        process.system(f"rm -rf {self.PERF_SUITE_PATH}",
+                       shell=True, sudo=True, ignore_status=True)
+        result = process.run(
+            f"git clone {perf_suite_repo} {self.PERF_SUITE_PATH}",
+            shell=True, sudo=True, ignore_status=True)
+        if result.exit_status != 0:
+            self.log.error("Failed to clone spyre-perf-suite on host: %s",
+                           result.stderr_text)
+            return False
+
+        self.log.info("Copying spyre-perf-suite to container")
+        if container_id == ObservabilityTests._nonroot_container_id:
+            rc, _, err = self._run_as_user(
+                f"podman cp {self.PERF_SUITE_PATH} {container_id}:/tmp/")
+        else:
+            try:
+                ObservabilityTests._podman.copy_to_container(
+                    container_id=container_id,
+                    src=self.PERF_SUITE_PATH, dst="/tmp/")
+                rc, err = 0, ""
+            except PodmanException as ex:
+                rc, err = 1, str(ex)
         if rc != 0:
-            self.log.error("Failed to clone spyre-perf-suite in container: %s", err)
+            self.log.error("Failed to copy spyre-perf-suite to container: %s", err)
             return False
 
         bench_cmd = (
@@ -1492,13 +1510,13 @@ class ObservabilityTests(Test):
                     self.log.error("%s container cleanup failed: %s",
                                    container_type.capitalize(), ex)
 
-        # Remove the host-side trace analyzer clone
-        try:
-            self.run_cmd(f"rm -rf {self.TRACE_ANALYZER_PATH}")
-            self.log.info("Removed: %s", self.TRACE_ANALYZER_PATH)
-        except Exception as ex:
-            self.log.warning("Failed to remove %s: %s",
-                             self.TRACE_ANALYZER_PATH, ex)
+        # Remove the host-side trace analyzer and perf suite clones
+        for path in (self.TRACE_ANALYZER_PATH, self.PERF_SUITE_PATH):
+            try:
+                self.run_cmd(f"rm -rf {path}")
+                self.log.info("Removed: %s", path)
+            except Exception as ex:
+                self.log.warning("Failed to remove %s: %s", path, ex)
 
         self.log.info("Resetting instance variables")
         for container_type, _ in containers_to_cleanup:
