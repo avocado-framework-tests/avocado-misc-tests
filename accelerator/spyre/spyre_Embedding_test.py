@@ -314,7 +314,7 @@ class SpyreEmbeddingTest(Test):
                 f"vllm serve {self.vllm_model_path}"
                 f" --max-model-len 512"
                 f" --max-num-seqs 64"
-                f" -tp 1"
+                f" -tp {self.aiu_world_size}"
                 f" -cc.mode STOCK_TORCH_COMPILE"
             )
             podman_cmd = (

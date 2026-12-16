@@ -612,8 +612,7 @@ class ObservabilityTests(Test):
                 f"vllm serve {self.vllm_model_path}"
                 f" --max-model-len {max_model_len}"
                 f" --max-num-seqs 32"
-                f" --num-gpu-blocks-override 2049"
-                f" -tp 1"
+                f" -tp {self.aiu_world_size}"
             )
             if idle:
                 vllm_cmd = "sleep infinity"
