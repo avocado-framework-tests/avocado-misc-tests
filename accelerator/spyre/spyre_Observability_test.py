@@ -661,7 +661,9 @@ class ObservabilityTests(Test):
                     return None
                 container_id = stdout.strip()
             else:
-                result = process.run(podman_cmd, shell=True)
+                # Fresh login session so current group membership is applied
+                result = process.run(
+                    f"su - root -c {shlex.quote(podman_cmd)}", shell=True)
                 if result.exit_status != 0:
                     self.log.error("Failed to create root container: %s", result.stderr_text)
                     return None

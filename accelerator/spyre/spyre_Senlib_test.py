@@ -14,6 +14,7 @@
 # Authors: Sai Janani (jananic@linux.ibm.com)
 
 import os
+import shlex
 import time
 import subprocess
 from threading import Thread, Event
@@ -571,7 +572,10 @@ class SenlibTests(Test):
             self.log.info("Image: %s", image)
             self.log.info("Container name: %s", container_name)
             self.log.info("Full podman command: %s", podman_cmd)
-            result = process.run(podman_cmd, shell=True)
+            # Start in a fresh login session so current group membership
+            # (spyre group) is applied and VFIO devices are accessible
+            result = process.run(f"su - root -c {shlex.quote(podman_cmd)}",
+                                 shell=True)
             if result.exit_status != 0:
                 self.cancel(f"Container creation failed: {result.stderr_text}")
             container_id = result.stdout_text.strip()
