@@ -151,7 +151,6 @@ LogDriver=k8s-file
                 f"vllm serve {model_path}"
                 f" --max-model-len {max_model_len}"
                 f" --max-num-seqs {max_batch_size}"
-                f" --num-gpu-blocks-override 2049"
                 f" -tp {tp_size}"
             )
             quadlet_content += f"""Environment=DTLOG_LEVEL=warning
@@ -332,10 +331,12 @@ WantedBy=default.target
             max_model_len = self.params.get("MAX_MODEL_LEN", default="")
             max_batch_size = self.params.get("MAX_BATCH_SIZE", default="")
 
+        tp_size = self.params.get("AIU_WORLD_SIZE", default="")
+
         params = {
             'aiu_ids': aiu_ids,
             'model_path': self.params.get("VLLM_MODEL_PATH", default=""),
-            'tp_size': self.params.get("AIU_WORLD_SIZE", default=""),
+            'tp_size': tp_size,
             'max_model_len': max_model_len,
             'max_batch_size': max_batch_size,
             'memory': self.params.get("MEMORY", default=""),

@@ -140,8 +140,10 @@ class EntityExtractionTest(Test):
             self.aiu_ids = self.aiu_ids.split()
             if "Mistral-Small-3.2-24B-Instruct-2506" in self.vllm_model_path:
                 self.aiu_ids = " ".join(self.aiu_ids[:2])
-            elif "Ministral-3-14b-Instruct-2512-BF16" in self.vllm_model_path or \
-                 "granite-vision-3.3-2b" in self.vllm_model_path:
+            elif "Ministral-3-14b-Instruct-2512-BF16" in self.vllm_model_path:
+                self.aiu_ids = self.aiu_ids[0]
+                self.aiu_world_size = 1
+            elif "granite-vision-3.3-2b" in self.vllm_model_path:
                 if len(self.aiu_ids) > 1:
                     self.aiu_ids = " ".join(self.aiu_ids[:2])
                     self.aiu_world_size = 2
@@ -318,16 +320,24 @@ class EntityExtractionTest(Test):
             else:
                 max_model_len = "4096"
             self.shm_size = "2G"
-            pcie_id = self.aiu_ids.split()[0] if self.aiu_ids else ""
-            spyre_device = self.pcie_to_vfio_num(pcie_id)
-            if spyre_device is None:
-                self.cancel(f"Could not map PCIe ID '{pcie_id}' to a vfio device number")
+            pcie_ids = self.aiu_ids.split() if self.aiu_ids else []
+            if "Mistral-Small-3.2-24B-Instruct-2506" in self.vllm_model_path:
+                pcie_ids = pcie_ids[:2]
+            else:
+                pcie_ids = pcie_ids[:1]
+            vfio_nums = []
+            for pcie_id in pcie_ids:
+                vfio_num = self.pcie_to_vfio_num(pcie_id)
+                if vfio_num is None:
+                    self.cancel(f"Could not map PCIe ID '{pcie_id}' to a vfio device number")
+                vfio_nums.append(vfio_num)
+            spyre_device = ",".join(vfio_nums)
+            tp_size = len(vfio_nums)
             vllm_cmd = (
                 f"vllm serve {self.vllm_model_path}"
                 f" --max-model-len {max_model_len}"
                 f" --max-num-seqs 32"
-                f" --num-gpu-blocks-override 2049"
-                f" -tp 1"
+                f" -tp {tp_size}"
             )
             podman_cmd = (
                 f"podman run"

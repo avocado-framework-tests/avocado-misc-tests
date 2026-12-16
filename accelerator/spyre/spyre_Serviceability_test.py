@@ -236,8 +236,7 @@ class SpyreServiceabilityTest(Test):
                 f"vllm serve {self.vllm_model_path}"
                 f" --max-model-len 32768"
                 f" --max-num-seqs 32"
-                f" --num-gpu-blocks-override 2049"
-                f" -tp 4"
+                f" -tp {self.aiu_world_size}"
             )
             podman_cmd = (
                 f"podman run"
