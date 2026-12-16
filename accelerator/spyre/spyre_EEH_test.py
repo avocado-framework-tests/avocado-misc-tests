@@ -79,45 +79,49 @@ class SpyreEEHTest(Test):
 
     def _check_file_exists(self, filepath):
         """
-        Check if a file exists and is readable.
+        Check if a sysfs/debugfs file exists.
 
         :param filepath: Path to the file
-        :return: True if file exists and is readable, False otherwise
+        :return: True if file exists, False otherwise
         """
-        if not os.path.exists(filepath):
+        res = process.run(f"test -e {filepath}", shell=True,
+                          sudo=True, ignore_status=True)
+        if res.exit_status != 0:
             self.log.error("File does not exist: %s", filepath)
-            return False
-        if not os.access(filepath, os.R_OK):
-            self.log.error("File is not readable: %s", filepath)
             return False
         return True
 
     def _read_sysfs_value(self, filepath):
         """
-        Read a value from a sysfs file.
+        Read a value from a sysfs/debugfs file.
 
         :param filepath: Path to the sysfs file
         :return: Content of the file as string, or None on error
         """
         try:
-            with open(filepath, 'r') as f:
-                value = f.read().strip()
+            cmd = f"cat {filepath}"
+            res = process.run(cmd, shell=True, sudo=True, ignore_status=True)
+            if res.exit_status == 0:
+                value = res.stdout_text.strip()
                 self.log.debug("Read from %s: %s", filepath, value)
                 return value
+            else:
+                self.log.error("Failed to read %s: %s", filepath, res.stderr_text)
+                return None
         except Exception as ex:
             self.log.error("Failed to read %s: %s", filepath, ex)
             return None
 
     def _write_sysfs_value(self, filepath, value):
         """
-        Write a value to a sysfs file.
+        Write a value to a sysfs/debugfs file.
 
         :param filepath: Path to the sysfs file
         :param value: Value to write
         :return: True on success, False on error
         """
         try:
-            cmd = f"echo {value} > {filepath}"
+            cmd = f"echo '{value}' | sudo tee {filepath} > /dev/null"
             result = process.run(
                 cmd, shell=True, sudo=True, ignore_status=True)
             if result.exit_status == 0:
